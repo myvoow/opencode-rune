@@ -252,6 +252,14 @@ impl App {
         close(self, tx);
     }
 
+    /// A Modal credential check belongs to the server selected when Connect opened.
+    pub(crate) fn close_modal_connect_on_server_switch(&mut self) {
+        let provider = self.connect().dialog().and_then(|open| open.dialog.provider.as_ref());
+        if provider.is_some_and(|p| p.id == opencode_kit::modal::ID) {
+            self.close_connect(&mut Tx::default());
+        }
+    }
+
     /// The integrations at `dir` (the server's default when none), once read.
     pub(crate) fn integrations(&self, dir: Option<&str>) -> Option<&[Integration]> {
         integrations(self, dir)

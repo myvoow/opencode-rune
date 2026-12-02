@@ -537,7 +537,7 @@ fn finish(d: &Dialog, p: &Provider, has_models: bool, connect: Option<Conn>, bac
     if has_models {
         return (with_step(d, p, Step::Models), toast);
     }
-    if p.id == CONSOLE
+    if matches!(p.id.as_str(), CONSOLE | opencode_kit::modal::ID)
         && let Some(connect) = connect
     {
         return (with_step(d, p, Step::NoModels { back, pending: false, connect }), toast);

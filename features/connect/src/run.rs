@@ -3,22 +3,34 @@
 //! via [`apply_reply`]. A window that can't write answers a write with the read-only message
 //! instead.
 
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::Duration;
 
 use opencode_kit::client::Server;
 use opencode_kit::integration::{AttemptStatus, Method, MethodKind};
+use opencode_kit::modal::{self, CheckError, Secret};
 use rune::Tx;
 use rune::machine::Attempt;
 use serde_json::Value;
 
 use crate::catalog::{self, CatalogRead, SyncAfter};
 use crate::dialog::{CLAUDE, CLAUDE_CHECK_TIMEOUT_S, CONSOLE, Effect, Event, Snapshot};
-use crate::machine::{Catalog, Effect as SignIn, Event as Answer, Outcome, Signin};
+use crate::machine::{Catalog, Effect as SignIn, EntryAction, Event as Answer, Outcome, Signin};
 use crate::picker_reads::{self, PickerList, PickerRead};
 use crate::ConnectHost;
 
 /// How long the Console's workspace providers may take to show after a sign-in.
 const CONSOLE_SETTLE_TRIES: u32 = 20;
+const MODAL_SETTLE_TRIES: u32 = 8;
+const MODAL_TIMEOUT: Duration = Duration::from_secs(3);
+
+pub(crate) struct CancelEntry(Arc<AtomicBool>);
+
+impl Drop for CancelEntry {
+    fn drop(&mut self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+}
 
 /// A background server request, timer, or next-poll deferred reply scheduled by the host.
 #[derive(Clone, Debug)]
@@ -88,8 +100,10 @@ pub enum ConnectRequest {
         dir: Option<String>,
         attempt: u32,
         signin: Signin,
-        value: String,
+        value: Secret,
         answer: Option<Value>,
+        action: EntryAction,
+        cancelled: Arc<AtomicBool>,
     },
     AccountActivate {
         session: u32,
@@ -159,7 +173,7 @@ pub enum ConnectReply {
         session: u32,
         check: u32,
     },
-    RetryConsoleRefresh {
+    RetryConnectionRefresh {
         dir: Option<String>,
         provider: String,
         session: u32,
@@ -242,11 +256,39 @@ pub fn execute_request(srv: &Server, request: ConnectRequest) -> ConnectReply {
             }
             ConnectReply::None
         }
-        ConnectRequest::SubmitEntry { session, provider, dir, attempt, signin, value, answer } => {
+        ConnectRequest::SubmitEntry { session, provider, dir, attempt, signin, value, answer, action, cancelled } => {
+            let is_cancelled = || cancelled.load(Ordering::Relaxed);
+            if is_cancelled() {
+                return ConnectReply::None;
+            }
+            if provider == modal::ID && !cfg!(target_arch = "wasm32") {
+                let check = modal::check_models(modal::BASE_URL, &value, MODAL_TIMEOUT, is_cancelled);
+                let event = match check {
+                    Err(CheckError::Cancelled) => return ConnectReply::None,
+                    Err(error) => Some(Answer::SubmitFailed { attempt, error: modal_error(error) }),
+                    Ok(models) if action == EntryAction::Check => Some(Answer::EntryChecked {
+                        attempt,
+                        message: if models.is_empty() {
+                            opencode_i18n::t!("rune.connect.modal.noModels").into()
+                        } else {
+                            opencode_i18n::t!("rune.connect.modal.verified").into()
+                        },
+                    }),
+                    Ok(_) => None,
+                };
+                if let Some(event) = event {
+                    return ConnectReply::DialogResult { session, provider, event, catalog: None };
+                }
+            }
+            if action == EntryAction::Check || is_cancelled() {
+                return ConnectReply::None;
+            }
             let code = matches!(signin, Signin::Code { .. });
             let result = match &signin {
-                Signin::Code { auth, .. } => srv.oauth_complete(&provider, &auth.attempt, dir.as_deref(), &value),
-                _ => srv.connect_key(&provider, dir.as_deref(), &value, answer.as_ref()),
+                Signin::Code { auth, .. } => srv.oauth_complete(&provider, &auth.attempt, dir.as_deref(), value.expose()),
+                _ if provider == modal::ID => srv.connect_key(&provider, dir.as_deref(), value.expose().trim(), answer.as_ref())
+                    .map_err(|_| opencode_i18n::t!("rune.connect.modal.saveFailed").into()),
+                _ => srv.connect_key(&provider, dir.as_deref(), value.expose(), answer.as_ref()),
             };
             let event = submit_result_event(attempt, code, result);
             ConnectReply::DialogResult { session, provider, event, catalog: None }
@@ -298,6 +340,16 @@ pub fn apply_reply(host: &mut dyn ConnectHost, reply: ConnectReply, tx: &mut Tx)
             );
         }
         ConnectReply::DialogResult { session, provider, event, catalog } => {
+            if provider == modal::ID && let Some(open) = host.connect_mut().dialog_mut()
+                && open.dialog.session == session
+                && let Some(current) = &open.dialog.provider
+                && current.id == provider
+                && let Some(state) = current.step.connect()
+                && let Answer::SubmitSucceeded { attempt } = &event
+                && crate::machine::attempt(state) == Some(*attempt)
+            {
+                open.entry = rune::TextEdit::new("");
+            }
             crate::connect_event(host, Event::Result { session, provider, event, catalog }, tx);
         }
         ConnectReply::AccountActivated { session, attempt, provider_name, account_label, result } => {
@@ -327,8 +379,14 @@ pub fn apply_reply(host: &mut dyn ConnectHost, reply: ConnectReply, tx: &mut Tx)
         ConnectReply::ClaudeTimedOut { session, check } => {
             crate::connect_event(host, Event::ClaudeTimedOut { session, check }, tx);
         }
-        ConnectReply::RetryConsoleRefresh { dir, provider, session, attempt, tries } => {
-            refresh_connection(host, dir, provider, session, attempt, Some(tries));
+        ConnectReply::RetryConnectionRefresh { dir, provider, session, attempt, tries } => {
+            if provider != modal::ID || host.connect().dialog().is_some_and(|open| {
+                open.dialog.session == session && open.dialog.provider.as_ref().is_some_and(|p| {
+                    p.id == provider && p.step.connect().and_then(crate::machine::attempt) == Some(attempt)
+                })
+            }) {
+                refresh_connection(host, dir, provider, session, attempt, Some(tries));
+            }
         }
         ConnectReply::None => {}
     }
@@ -529,31 +587,48 @@ fn run_sign_in(host: &mut dyn ConnectHost, session: u32, provider: String, effec
                 request: ConnectRequest::CancelSignIn { provider, dir, command, attempt_id },
             });
         }
-        SignIn::Submit { attempt, signin, value, answer } => {
+        SignIn::Submit { attempt, signin, value, answer, action } => {
             let code = matches!(signin, Signin::Code { .. });
             let answer = answer.map(Value::Object);
-            if !host.can_write() {
+            if action == EntryAction::Save && !host.can_write() {
                 let event = submit_result_event(attempt, code, Err(read_only()));
                 host.spawn_job(ConnectJob::Defer {
                     reply: ConnectReply::DialogResult { session, provider, event, catalog: None },
                 });
                 return;
             }
+            let cancelled = Arc::new(AtomicBool::new(false));
+            if provider == modal::ID && let Some(open) = host.connect_mut().dialog_mut() {
+                open.entry_request = Some(CancelEntry(cancelled.clone()));
+            }
             host.spawn_job(ConnectJob::Server {
                 delay: Duration::ZERO,
-                request: ConnectRequest::SubmitEntry { session, provider, dir, attempt, signin, value, answer },
+                request: ConnectRequest::SubmitEntry { session, provider, dir, attempt, signin, value, answer, action, cancelled },
             });
         }
         SignIn::Refresh { attempt, method } => {
             let wait = console && method.kind != MethodKind::Key;
-            refresh_connection(host, dir, provider, session, attempt, wait.then_some(CONSOLE_SETTLE_TRIES));
+            let tries = if provider == modal::ID { Some(MODAL_SETTLE_TRIES) } else { wait.then_some(CONSOLE_SETTLE_TRIES) };
+            refresh_connection(host, dir, provider, session, attempt, tries);
         }
         SignIn::Sync => catalog::sync_catalogs(host, dir),
     }
 }
 
-/// Reads the catalogs after a sign-in. The Console's workspace providers can land after its
-/// grant, so its refresh (`tries`) reads again until they show or the tries run out.
+fn modal_error(error: CheckError) -> String {
+    match error {
+        CheckError::Missing => opencode_i18n::t!("rune.connect.modal.tokenMissing").into(),
+        CheckError::Invalid => opencode_i18n::t!("rune.connect.modal.tokenInvalid").into(),
+        CheckError::Unauthorized => opencode_i18n::t!("rune.connect.modal.unauthorized").into(),
+        CheckError::Forbidden => opencode_i18n::t!("rune.connect.modal.forbidden").into(),
+        CheckError::Timeout => opencode_i18n::t!("rune.connect.modal.timeout").into(),
+        CheckError::Unreachable => opencode_i18n::t!("rune.connect.modal.unreachable").into(),
+        CheckError::Response | CheckError::Cancelled => opencode_i18n::t!("rune.connect.modal.response").into(),
+        CheckError::Http(status) => opencode_i18n::t!("rune.connect.modal.http", status = status.to_string()),
+    }
+}
+
+/// A server may publish its models a little after storing a credential.
 fn refresh_connection(host: &mut dyn ConnectHost, dir: Option<String>, provider: String, session: u32, attempt: u32, tries: Option<u32>) {
     catalog::sync_catalogs_with(
         host,
@@ -573,8 +648,12 @@ fn finish_refresh_connection(
     ok: bool,
     tx: &mut Tx,
 ) {
-    if provider == CONSOLE && !ok {
-        let error = opencode_i18n::t!("provider.connect.console.refreshFailed").into();
+    if matches!(provider.as_str(), CONSOLE | modal::ID) && !ok {
+        let error = if provider == modal::ID {
+            opencode_i18n::t!("rune.connect.modal.catalogFailed").into()
+        } else {
+            opencode_i18n::t!("provider.connect.console.refreshFailed").into()
+        };
         crate::connect_event(
             host,
             Event::Result { session, provider, event: Answer::RefreshFailed { attempt, error }, catalog: None },
@@ -582,18 +661,20 @@ fn finish_refresh_connection(
         );
         return;
     }
+    let has_models = crate::has_models(host, &provider);
+    let waiting = if provider == modal::ID { !has_models } else { !console_loaded(host) };
     if let Some(n) = tries.filter(|n| *n > 0)
-        && !console_loaded(host)
+        && waiting
     {
         host.spawn_job(ConnectJob::Timer {
             delay: Duration::from_millis(500),
-            reply: ConnectReply::RetryConsoleRefresh { dir, provider, session, attempt, tries: n - 1 },
+            reply: ConnectReply::RetryConnectionRefresh { dir, provider, session, attempt, tries: n - 1 },
         });
         return;
     }
     let catalog = Snapshot {
-        pending: tries == Some(0) && !console_loaded(host),
-        has_models: crate::has_models(host, &provider),
+        pending: provider == CONSOLE && tries == Some(0) && waiting,
+        has_models,
         sign_in_model: (provider != CONSOLE).then(|| sign_in_model(host, &provider)).flatten(),
     };
     crate::connect_event(

@@ -44,7 +44,8 @@ impl Signin {
 }
 
 #[derive(Clone, Debug, PartialEq)]
-pub enum EntryError {
+pub enum EntryFeedback {
+    Notice(String),
     Required,
     Rejected(String),
 }
@@ -54,7 +55,7 @@ pub enum EntryError {
 #[derive(Clone, Debug, PartialEq)]
 pub enum Paste {
     Unsupported,
-    Editing { open: Option<bool>, error: Option<EntryError> },
+    Editing { open: Option<bool>, error: Option<EntryFeedback> },
     Sending,
     Accepted,
 }
@@ -87,7 +88,7 @@ pub enum State {
     Choosing { attempt: u32, catalog: Rc<Catalog> },
     Form(Sel, form::Form),
     Starting(Sel),
-    Entering(Sel, Signin, Option<EntryError>),
+    Entering(Sel, Signin, Option<EntryFeedback>),
     Submitting(Sel, Signin),
     Waiting(Sel, Signin),
     Refreshing(Sel, Signin),
@@ -107,13 +108,21 @@ pub enum Outcome {
     Unreachable(String),
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum EntryAction {
+    Check,
+    Save,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Event {
     Loaded { attempt: u32, catalog: Catalog, manual: bool },
     MethodSelected(usize),
     Form(form::Input),
     FormBrowserOpened { attempt: u32, browser: u32, opened: bool },
-    EntrySubmitted(String),
+    EntrySubmitted { value: opencode_kit::modal::Secret, action: EntryAction },
+    EntryEdited,
+    EntryChecked { attempt: u32, message: String },
     PasteToggle(bool),
     PasteEdited,
     PasteSubmit(String),
@@ -146,6 +155,7 @@ impl Event {
             | Self::StartFailed { attempt, .. }
             | Self::Polled { attempt, .. }
             | Self::PasteResult { attempt, .. }
+            | Self::EntryChecked { attempt, .. }
             | Self::SubmitSucceeded { attempt }
             | Self::SubmitFailed { attempt, .. }
             | Self::RefreshSucceeded { attempt }
@@ -164,7 +174,7 @@ pub enum Effect {
     Poll { attempt: u32, signin: Signin, delay: bool },
     PollStop,
     Cancel { command: bool, attempt_id: String },
-    Submit { attempt: u32, signin: Signin, value: String, answer: Option<Answer> },
+    Submit { attempt: u32, signin: Signin, value: opencode_kit::modal::Secret, answer: Option<Answer>, action: EntryAction },
     Paste { attempt: u32, attempt_id: String, value: String },
     Refresh { attempt: u32, method: Method },
     /// Reloads the catalogs without reporting back, for a credential saved after the dialog moved on.
@@ -265,18 +275,20 @@ fn selected(state: &State, event: Event, catalog: Rc<Catalog>, at: u32) -> Trans
             _ => same(state, vec![]),
         },
         State::Starting(s) => started(s, event),
-        State::Entering(s, signin, _) => match event {
-            Event::EntrySubmitted(value) if value.trim().is_empty() => (State::Entering(s.clone(), signin.clone(), Some(EntryError::Required)), vec![]),
-            Event::EntrySubmitted(value) => {
+        State::Entering(s, signin, feedback) => match event {
+            Event::EntryEdited if feedback.is_some() => (State::Entering(s.clone(), signin.clone(), None), vec![]),
+            Event::EntrySubmitted { value, .. } if value.expose().trim().is_empty() => (State::Entering(s.clone(), signin.clone(), Some(EntryFeedback::Required)), vec![]),
+            Event::EntrySubmitted { value, action } => {
                 let attempt = s.attempt + 1;
-                let effect = Effect::Submit { attempt, signin: signin.clone(), value, answer: s.answer.clone() };
+                let effect = Effect::Submit { attempt, signin: signin.clone(), value, answer: s.answer.clone(), action };
                 (State::Submitting(s.at(attempt), signin.clone()), vec![effect])
             }
             _ => same(state, vec![]),
         },
         State::Submitting(s, signin) => match event {
+            Event::EntryChecked { message, .. } => (State::Entering(s.clone(), signin.clone(), Some(EntryFeedback::Notice(message))), vec![]),
             Event::SubmitSucceeded { .. } => refresh(s, signin.clone()),
-            Event::SubmitFailed { error, .. } => (State::Entering(s.clone(), signin.clone(), Some(EntryError::Rejected(error))), vec![]),
+            Event::SubmitFailed { error, .. } => (State::Entering(s.clone(), signin.clone(), Some(EntryFeedback::Rejected(error))), vec![]),
             _ => same(state, vec![]),
         },
         State::Waiting(s, signin) => polled(s, signin, event),
@@ -459,11 +471,11 @@ fn polled(s: &Sel, signin: &Signin, event: Event) -> Transition {
                     *paste = Paste::Sending;
                     effects.push(Effect::Paste { attempt: s.attempt, attempt_id: auth.attempt.clone(), value: value.trim().to_owned() });
                 }
-                (Paste::Editing { .. }, Event::PasteSubmit(_)) => *paste = Paste::Editing { open: Some(true), error: Some(EntryError::Required) },
+                (Paste::Editing { .. }, Event::PasteSubmit(_)) => *paste = Paste::Editing { open: Some(true), error: Some(EntryFeedback::Required) },
                 (Paste::Sending, Event::PasteResult { result, .. }) => {
                     *paste = match result {
                         Ok(()) => Paste::Accepted,
-                        Err(message) => Paste::Editing { open: Some(true), error: Some(EntryError::Rejected(message)) },
+                        Err(message) => Paste::Editing { open: Some(true), error: Some(EntryFeedback::Rejected(message)) },
                     }
                 }
                 _ => {}

@@ -119,7 +119,7 @@ pub fn body<H: ConnectHost + 'static>(s: &H, p: &Pal, frame: Frame) -> El {
         Body::Models => return col(),
         Body::Accounts => accounts::view(s, p),
         Body::Claude { checking, can_check, timed_out } => claude(s, p, checking, can_check, timed_out),
-        Body::NoModels { pending, refreshing } => no_models::<H>(p, pending, refreshing),
+        Body::NoModels { pending, refreshing } => no_models::<H>(p, pending, refreshing, provider.id == opencode_kit::modal::ID),
         Body::ConsoleSignIn { copied } => col().px(8.0).child(console_sign_in(s, p, copied)),
         Body::ConsoleStart { sign_in, api_key } => console_start::<H>(p, sign_in, api_key),
         Body::ConsoleKey { sign_in } => auth::console_key(s, p, sign_in),
@@ -335,22 +335,26 @@ fn copy_link(host: &mut dyn ConnectHost, tx: &mut Tx) {
     crate::connect_event(host, Event::LinkCopied { session, attempt_id: auth.attempt, copied: true }, tx);
 }
 
-fn no_models<H: ConnectHost + 'static>(p: &Pal, pending: bool, refreshing: bool) -> El {
-    let open_again = (!pending).then(|| {
+fn no_models<H: ConnectHost + 'static>(p: &Pal, pending: bool, refreshing: bool, modal: bool) -> El {
+    let open_again = (!pending && !modal).then(|| {
         ui::button(opencode_i18n::t!("provider.connect.console.openAgain"), ButtonVariant::Ghost)
             .on_press_tx(|s: &mut H, tx: &mut Tx| open_url(s, CONSOLE_URL, tx))
             .build(kit(p))
     });
-    let refresh = ui::button(opencode_i18n::t!("provider.connect.console.refresh"), ButtonVariant::Submit)
+    let refresh_label = if modal { opencode_i18n::t!("rune.connect.modal.refresh") }
+        else { opencode_i18n::t!("provider.connect.console.refresh") };
+    let refresh = ui::button(refresh_label, ButtonVariant::Submit)
         .disabled(refreshing)
         .on_press_tx(|s: &mut H, tx: &mut Tx| input(s, Input::Refresh, tx))
         .build(kit(p))
         .busy(refreshing);
-    build_no_models_layout(p, pending, open_again, refresh)
+    build_no_models_layout(p, pending, open_again, refresh, modal)
 }
 
-fn build_no_models_layout(p: &Pal, pending: bool, open_again: Option<El>, refresh: El) -> El {
-    let about = if pending {
+fn build_no_models_layout(p: &Pal, pending: bool, open_again: Option<El>, refresh: El, modal: bool) -> El {
+    let about = if modal {
+        opencode_i18n::t!("rune.connect.modal.noModels")
+    } else if pending {
         opencode_i18n::t!("provider.connect.console.modelsLoading")
     } else {
         opencode_i18n::t!("provider.connect.console.noModels")
@@ -368,7 +372,8 @@ fn build_no_models_layout(p: &Pal, pending: bool, open_again: Option<El>, refres
                         .gap(8.0)
                         .center_y()
                         .child(icon(&ic::CIRCLE_CHECK, 16.0).color(p.text))
-                        .child(text(opencode_i18n::t!("provider.connect.console.connected")).font(BODY_MED).color(p.text)),
+                        .child(text(if modal { opencode_i18n::t!("rune.connect.modal.verified") }
+                            else { opencode_i18n::t!("provider.connect.console.connected") }).font(BODY_MED).color(p.text)),
                 )
                 .child(step_text(p, about.into())),
         )
@@ -431,4 +436,14 @@ fn trigger_claude_check(host: &mut dyn ConnectHost, tx: &mut Tx) {
         .map(|i| i.accounts().iter().map(|a| a.id.clone()).collect())
         .unwrap_or_default();
     crate::connect_event(host, Event::ClaudeCheck { replacing }, tx);
+}
+
+pub(super) fn refresh_modal<H: ConnectHost + 'static>(p: &Pal) -> El {
+    ui::button(opencode_i18n::t!("rune.connect.modal.refresh"), ButtonVariant::Ghost)
+        .on_press_tx(|s: &mut H, _| {
+            let dir = crate::connect_dir(s).map(str::to_owned);
+            catalog::sync_catalogs(s, dir);
+        })
+        .build(kit(p))
+        .key("connect-modal-refresh")
 }

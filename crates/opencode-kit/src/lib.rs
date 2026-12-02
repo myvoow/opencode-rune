@@ -11,6 +11,7 @@ pub use client::mcp as client_mcp;
 pub mod integration;
 pub mod local_service;
 pub mod mention;
+pub mod modal;
 pub mod model;
 pub mod pairing;
 pub mod path;

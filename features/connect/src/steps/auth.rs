@@ -1,6 +1,7 @@
 //! Sign-in steps: API key entry, OAuth code entry, browser OAuth wait (with optional redirect
 //! URL paste), and server-side command execution output.
 
+use opencode_kit::modal::{self, Secret};
 use opencode_ui::focus::FocusExt;
 use rune::{El, TextStyle, Tx, col, el, icon, row, spacer, text};
 use rune_kit::{ButtonVariant, TextInput};
@@ -8,7 +9,7 @@ use rune_theme_opencode::icons as ic;
 use opencode_ui::palette::{Pal, kit};
 
 use super::{current, input, provider_id, step_text};
-use crate::machine::{self as conn, Event as Input, State as Conn};
+use crate::machine::{self as conn, EntryAction, Event as Input, State as Conn};
 use crate::ui::{self, BODY, BODY_MED, LABEL};
 use crate::{AuthHost, ConnectHost};
 
@@ -18,12 +19,14 @@ const FIELD: TextStyle = TextStyle::new(14.0, 440.0).mono().lh(21.0);
 const FIELD_LABEL: TextStyle = TextStyle::new(13.0, 530.0).lh(18.0);
 
 /// The entry error under the API key or code field.
-fn entry_error(c: &Conn, code: bool) -> Option<String> {
+fn entry_error(c: &Conn, code: bool, is_modal: bool) -> Option<String> {
     match c {
-        Conn::Entering(_, _, Some(conn::EntryError::Rejected(m))) => Some(m.clone()),
-        Conn::Entering(_, _, Some(conn::EntryError::Required)) => Some(
+        Conn::Entering(_, _, Some(conn::EntryFeedback::Rejected(m))) => Some(m.clone()),
+        Conn::Entering(_, _, Some(conn::EntryFeedback::Required)) => Some(
             if code {
                 opencode_i18n::t!("provider.connect.oauth.code.required")
+            } else if is_modal {
+                opencode_i18n::t!("rune.connect.modal.tokenMissing")
             } else {
                 opencode_i18n::t!("provider.connect.apiKey.required")
             }
@@ -35,7 +38,7 @@ fn entry_error(c: &Conn, code: bool) -> Option<String> {
 
 fn submit_entry(host: &mut dyn ConnectHost, tx: &mut Tx) {
     let value = host.connect().dialog().map_or(String::new(), |o| o.entry.text.clone());
-    input(host, Input::EntrySubmitted(value), tx);
+    input(host, Input::EntrySubmitted { value: Secret::new(value), action: EntryAction::Save }, tx);
 }
 
 fn submit_redirect(host: &mut dyn ConnectHost, tx: &mut Tx) {
@@ -187,6 +190,9 @@ fn entry_form<H: ConnectHost + 'static>(
         .invalid(error.is_some())
         .on_edit(|s: &mut H| s.connect_mut().entry_mut())
         .on_submit(|s: &mut H, tx: &mut Tx| submit_entry(s, tx));
+    let field = if provider_id(s) == modal::ID {
+        field.on_change(|s: &mut H, tx: &mut Tx| input(s, Input::EntryEdited, tx))
+    } else { field };
     let field = if let Some(message) = &error { field.description(message) } else { field };
     let field = field.build(kit(p)).key("connect-entry");
     let mut cont = ui::button(opencode_i18n::t!("common.continue"), ButtonVariant::Submit)
@@ -215,22 +221,47 @@ fn build_entry_form_layout(p: &Pal, label: String, field: El, error: Option<Stri
 
 pub(super) fn key<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
     let c = current(s);
-    let name = crate::provider_name(s, &provider_id(s));
+    let id = provider_id(s);
+    let name = crate::provider_name(s, &id);
+    let is_modal = id == modal::ID;
+    let submitting = conn::submitting(c);
+    let test = (is_modal && !cfg!(target_arch = "wasm32")).then(|| {
+        ui::button(opencode_i18n::t!("rune.connect.modal.test"), ButtonVariant::Ghost)
+            .disabled(submitting)
+            .on_press_tx(|s: &mut H, tx: &mut Tx| {
+                let value = s.connect().dialog().map_or(String::new(), |o| o.entry.text.clone());
+                input(s, Input::EntrySubmitted { value: Secret::new(value), action: EntryAction::Check }, tx);
+            })
+            .build(kit(p))
+            .key("connect-modal-test")
+    });
+    let notice = match c {
+        Conn::Entering(_, _, Some(conn::EntryFeedback::Notice(message))) => {
+            Some(step_text(p, message.clone()).role("status").key("connect-modal-status"))
+        }
+        _ => None,
+    };
     col()
         .key("connect-key")
         .px(8.0)
         .gap(20.0)
-        .child(step_text(p, opencode_i18n::t!("provider.connect.apiKey.description", provider = name)))
+        .child(step_text(p, if is_modal {
+            opencode_i18n::t!("rune.connect.modal.description", url = modal::BASE_URL)
+        } else {
+            opencode_i18n::t!("provider.connect.apiKey.description", provider = name)
+        }))
         .child(entry_form(
             s,
             p,
-            opencode_i18n::t!("provider.connect.apiKey.label", provider = name),
+            if is_modal { opencode_i18n::t!("rune.connect.modal.token").into() }
+            else { opencode_i18n::t!("provider.connect.apiKey.label", provider = name) },
             opencode_i18n::t!("provider.connect.apiKey.placeholder"),
-            entry_error(c, false),
-            conn::submitting(c),
+            entry_error(c, false, is_modal),
+            submitting,
             false,
-            None,
+            test,
         ))
+        .children(notice)
 }
 
 /// OpenCode API key step (`ConsoleKeyView` in `packages/app/src/providers/connect/dialog.tsx:1025-1071`,
@@ -280,7 +311,7 @@ pub(super) fn console_key<H: ConnectHost + 'static>(s: &H, p: &Pal, sign_in: Opt
             p,
             opencode_i18n::t!("provider.connect.console.key.label").into(),
             opencode_i18n::t!("provider.connect.apiKey.placeholder"),
-            entry_error(c, false),
+            entry_error(c, false, false),
             submitting,
             true,
             sign_in_btn,
@@ -302,7 +333,7 @@ pub(super) fn code<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
             p,
             opencode_i18n::t!("provider.connect.oauth.code.label", method = method),
             opencode_i18n::t!("provider.connect.oauth.code.placeholder"),
-            entry_error(c, true),
+            entry_error(c, true, false),
             conn::submitting(c),
             false,
             browser_btn,
@@ -354,8 +385,8 @@ pub(super) fn browser<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
             if shown {
                 let label = opencode_i18n::t!("ui.redirectPaste.label");
                 let message = err.map(|e| match e {
-                    conn::EntryError::Required => opencode_i18n::t!("ui.redirectPaste.required"),
-                    conn::EntryError::Rejected(m) => m.as_str(),
+                    conn::EntryFeedback::Required => opencode_i18n::t!("ui.redirectPaste.required"),
+                    conn::EntryFeedback::Rejected(m) | conn::EntryFeedback::Notice(m) => m.as_str(),
                 });
                 let field = TextInput::new(&open.entry)
                     .large()

@@ -564,12 +564,12 @@ pub fn leave(s: &mut App) {
     peer::leave(s);
 }
 
-/// The window works against `key` from now on, mid-turn (a tab or a session of another server
-/// opens).
+/// The window switches to `key` mid-turn when opening another server's tab or session.
 pub fn switch(s: &mut App, key: &ServerKey) {
     if *key == s.checkout.active || !s.live() {
         return;
     }
+    s.close_modal_connect_on_server_switch();
     snap(s);
     peer::leave(s);
     swap_to(s, key);

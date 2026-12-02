@@ -225,6 +225,7 @@ pub(super) fn view<H: ConnectHost + 'static>(s: &H, p: &Pal) -> El {
         .child(el().h(0.5).mt(4.0).mb(6.0).mx(-6.0).fill(p.border_muted))
         .child(rows)
         .child(add)
+        .children((id == opencode_kit::modal::ID).then(|| super::refresh_modal::<H>(p)))
 }
 
 fn account_menu<H: ConnectHost + 'static>(p: &Pal, id: &str) -> El {

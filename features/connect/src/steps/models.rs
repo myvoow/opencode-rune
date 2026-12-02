@@ -156,7 +156,8 @@ pub fn view<H: ConnectHost + 'static>(s: &H, open: &Open, p: &Pal, id: &str, pro
         .on_input_change(|s: &mut H, tx: &mut Tx| clear_active(s, tx))
         .on_input_key(|s: &mut H, ev, tx| crate::key(s, ev, tx));
 
-    let trailing: Vec<El> = remote.into_iter().collect();
+    let refresh = (id == opencode_kit::modal::ID).then(|| super::refresh_modal::<H>(p));
+    let trailing: Vec<El> = remote.into_iter().chain(refresh).collect();
     let mut list = pop::List::new("connect-models-list", LIST).stuck_headers(p);
     let multi = group_count > 1;
     let mut last_group = "";

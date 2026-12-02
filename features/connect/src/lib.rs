@@ -66,6 +66,7 @@ pub struct Open {
     pub active: Option<String>,
     /// The API key or the pasted code; a new step starts it empty.
     pub entry: TextEdit,
+    pub(crate) entry_request: Option<run::CancelEntry>,
     /// A form step's text, or its own answer; a new step starts it on its default.
     pub field: TextEdit,
     /// The account whose options are open.
@@ -434,6 +435,7 @@ fn open_with(host: &mut dyn ConnectHost, provider: Option<&str>, from_settings: 
             search: focused(""),
             active: None,
             entry: TextEdit::new(""),
+            entry_request: None,
             field: TextEdit::new(""),
             menu: None,
             rename: TextEdit::new(""),
@@ -530,6 +532,7 @@ fn fresh_inputs(host: &mut dyn ConnectHost) {
     let in_models = open.dialog.provider.as_ref().is_some_and(|p| matches!(p.step, Step::Models));
     open.field = focused(&value);
     open.entry = focused("");
+    open.entry_request = None;
     if in_models {
         open.search = focused("");
         open.active = None;

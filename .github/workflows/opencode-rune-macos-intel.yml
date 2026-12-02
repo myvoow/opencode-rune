@@ -1,0 +1,80 @@
+name: OpenCode (Rune) macOS Intel
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [build/macos-intel]
+  pull_request:
+    branches: [dev]
+    paths:
+      - "apps/desktop/**"
+      - "crates/**"
+      - "features/**"
+      - "plugins/**"
+      - "scripts/**"
+      - "Cargo.*"
+      - "rust-toolchain.toml"
+      - ".cargo/**"
+      - ".github/workflows/opencode-rune-macos-intel.yml"
+      - ".github/release/upload/**"
+      - ".github/release/write-checksums.sh"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: macos-intel-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  macos-intel:
+    runs-on: macos-26-intel
+    timeout-minutes: 120
+    env:
+      OPENCODE_RUNE_TARGET: x86_64-apple-darwin
+      OPENCODE_RUNE_PROFILE: release-thin
+      OPENCODE_RUNE_BUILD_CHANNEL: dev
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install native Intel build dependencies
+        run: |
+          test "$(uname -m)" = x86_64 || { echo "::error::This job requires an Intel Mac."; exit 1; }
+          rustup toolchain install
+          rustup target add "$OPENCODE_RUNE_TARGET"
+          rustup target list --installed | grep -Fx "$OPENCODE_RUNE_TARGET"
+          command -v nasm || brew install nasm
+      - name: Build, verify and smoke test OpenCode (Rune)
+        run: |
+          export OPENCODE_RUNE_VERSION
+          OPENCODE_RUNE_VERSION=$(sed -n 's/^version = "\([^"]*\)"/\1/p' apps/desktop/Cargo.toml)
+          export OPENCODE_RUNE_SYMBOLS="$RUNNER_TEMP/macos-intel"
+          mkdir -p "$RUNNER_TEMP/app" "$OPENCODE_RUNE_SYMBOLS"
+          bash apps/desktop/scripts/build-app.sh "$RUNNER_TEMP/app"
+          app="$RUNNER_TEMP/app/OpenCode (Rune).app"
+          for executable in "$app/Contents/MacOS/opencode-desktop" "$app/Contents/Resources/opencode-cli"; do
+            file "$executable"
+            if [ "$(lipo -archs "$executable")" != x86_64 ]; then
+              echo "::error::Expected x86_64 in $executable"
+              exit 1
+            fi
+          done
+          OPENCODE_RUNE_SMOKE_HEADLESS=1 bash apps/desktop/scripts/smoke-app.sh "$app"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "$OPENCODE_RUNE_SYMBOLS/OpenCode-Rune-macos-x64.zip"
+      - uses: ./.github/release/upload
+        with:
+          name: opencode-rune-macos-x64
+          path: ${{ runner.temp }}/macos-intel
+          retention-days: "7"
+      - name: Run guardrails and Rust checks
+        run: |
+          bash scripts/guardrails.sh
+          cargo check --locked --workspace
+          cargo test --locked --workspace
+          cargo run --locked -p opencode-kit --example modal-contract
+          cargo run --locked -p session-view --example modal-selection
+      - name: Run strict Clippy
+        run: scripts/clippy.sh --locked
